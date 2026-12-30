@@ -210,4 +210,35 @@ class MySqlContractTest {
         assertNull(bob.expire());
         assertNull(pick(bob));
     }
+
+    @Test @Order(8) void deferredReservationIsReusableOnlyByTheCurrentLease() {
+        var policy=new Policy(15000,4000,120,3,3);
+        var a=new LeaseQueue(db,policy,Checkpoints.NONE,UUID.randomUUID().toString());
+        var b=new LeaseQueue(db,policy,Checkpoints.NONE,UUID.randomUUID().toString());
+        var writes=new Attempts(db,policy,Checkpoints.NONE);
+        String batch=submit("reserved-replay");
+        var first=pick(a).lease();
+        assertEquals(batch,first.batch());
+        var refused=writes.reserve(first,"READ",-1,false).ticket();
+        assertTrue(writes.rejected(refused,false,2,5_000_000));
+        var parked=writes.reserve(first,"READ",-1,true).ticket();
+        assertEquals(2,parked.attempt());
+        assertEquals(1,parked.rejected());
+        writes.resume(parked);
+        assertEquals("RESERVED",writes.status(parked));
+        assertEquals(2,db.metadata.sql.queryForObject(
+                "SELECT COUNT(*) FROM sc_attempt WHERE job_id=?",Integer.class,first.id()));
+
+        // An unsubmitted ticket is fenced just like an already running task.
+        assertEquals(1,db.metadata.sql.update("""
+                UPDATE sc_job SET lease_until=TIMESTAMPADD(SECOND,-1,UTC_TIMESTAMP(6))
+                WHERE job_id=? AND epoch=?""",first.id(),first.epoch()));
+        var second=pick(b).lease();
+        assertEquals(first.epoch()+1,second.epoch());
+        assertEquals("ABANDONED",writes.status(parked));
+        assertThrows(Stale.class,() -> writes.resume(parked));
+        assertThrows(Stale.class,() -> writes.accepted(parked));
+        writes.timeout(second,List.of());
+        assertEquals("TIMEOUT",requests.batch(CLIENT,batch).items().getFirst().code());
+    }
 }
