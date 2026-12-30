@@ -4,6 +4,7 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -50,7 +51,9 @@ def main():
                             "clean", "verify"], cwd=ROOT, env=test_env, check=True)
     finally:
         # Restrict cleanup to this run's isolated container, including its anonymous data volume.
-        subprocess.run([docker, "rm", "--force", "--volumes", cid], check=True)
+        clean = subprocess.run([docker, "rm", "--force", "--volumes", cid])
+        if clean.returncode and sys.exc_info()[0] is None:
+            clean.check_returncode()
 
 
 if __name__ == "__main__":
