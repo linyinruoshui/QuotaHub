@@ -41,7 +41,7 @@ python3 verification/p311/check.py out/check-01
 
 批处理端使用实际 JVM、线程池和队列。常驻端使用实际调度和租约代码，测试进程通过 SQLite 串行执行简化后的 SQL。检测器会检查票据身份、计数、任务状态和日志顺序。耗时取决于机器负载，固定时限的故障注入要在空闲机器上运行。
 
-真实数据库测试需要 Docker 和 Maven。下面的脚本为本次测试创建一次性 MySQL 8.4 容器、随机凭证和本地临时目录，退出后清理本次容器。首次使用会拉取镜像。它运行 8 项数据库契约测试。常驻 API 的完整双实例回归需另行验证。
+真实数据库测试需要 Docker 和 Maven。下面的脚本为本次测试创建一次性 MySQL 8.4 容器、随机凭证和本地临时目录，退出后清理本次容器。首次使用会拉取镜像。它运行 8 项数据库契约测试。常驻 API 另有[基于原生 MySQL 8.4 的 33 个实测场景](verification/p311/real/README.md)，覆盖未插桩冒烟、扩容、总截止、双实例故障接管、同批公平性和多组 FLUSH。
 
 ```bash
 python3 verification/p311/mysql_check.py
@@ -54,4 +54,4 @@ mvn -B -ntp clean install
 mvn -B -ntp -f starter-consumer/pom.xml clean verify
 ```
 
-[查看本轮问题、验证结果与未完成项](docs/P3.1.1.md)
+[查看原始 P3.1.1 问题与模型验证记录](docs/P3.1.1.md)
