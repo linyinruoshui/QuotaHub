@@ -1,0 +1,148 @@
+package dev.simcompare.persistence;
+
+import dev.simcompare.persistence.Model.*;
+import dev.simcompare.persistence.Work.*;
+import org.junit.jupiter.api.*;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.util.*;
+import java.util.concurrent.*;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** Separate, fresh, native MySQL schema. No embedded substitute or skip condition. */
+@Timeout(25)
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
+class MySqlContractTest {
+    static Database db;
+    static Database.Config cfg;
+    static Requests requests;
+    static Item item;
+    static LeaseQueue alice, bob;
+    static Attempts attempts;
+    static final Policy POLICY=new Policy(1300,300,120,3,3);
+    static final String CLIENT="mysql_it";
+
+    @BeforeAll static void init() throws Exception {
+        cfg=Database.Config.environment();
+        db=new Database(cfg);
+        assertTrue(db.metadata.sql.queryForObject("SELECT VERSION()",String.class).startsWith("8.4."));
+        assertEquals(0,count("sc_job"));
+        requests=new Requests(db,Checkpoints.NONE);
+        alice=new LeaseQueue(db,POLICY,Checkpoints.NONE,UUID.randomUUID().toString());
+        bob=new LeaseQueue(db,POLICY,Checkpoints.NONE,UUID.randomUUID().toString());
+        attempts=new Attempts(db,POLICY,Checkpoints.NONE);
+        String file=Model.id("f");
+        Path storage=Path.of(Database.Config.required("SC_STORAGE"));
+        assertEquals(cfg.name(),Files.readString(storage.resolve(".scope")));
+        Path path=Files.createDirectory(storage.resolve("in")).resolve(file+".csv");
+        byte[] data="channel,frame,value\r\nA,1,0.100\r\n".getBytes(StandardCharsets.UTF_8);
+        Files.write(path,data,java.nio.file.StandardOpenOption.CREATE_NEW);
+        requests.remember(CLIENT,new FileRef(file,"in/"+file+".csv",Model.sha(data),data.length));
+        item=new Item("X",file,file,"0.10",3);
+    }
+    @AfterAll static void finish() { if (db!=null) db.close(); }
+    int jobs() { return count("sc_job"); }
+    static int count(String table) {
+        return db.metadata.sql.queryForObject("SELECT COUNT(*) FROM "+table,Integer.class);
+    }
+    static String submit(String key) { return requests.batch(CLIENT,key,List.of(item),1024).id(); }
+    static Picked pick(LeaseQueue q) { return q.claim(4096,4096,Set.of()); }
+
+    @Test @Order(1) void freshAndRepeatedMigrationHaveSameChecksums() {
+        String q="SELECT checksum FROM flyway_schema_history WHERE success=1 ORDER BY installed_rank";
+        var first=db.metadata.sql.queryForList(q,Integer.class);
+        assertEquals(2,first.size());
+        try (var second=new Database(cfg)) {
+            assertEquals(first,second.metadata.sql.queryForList(q,Integer.class));
+            assertEquals(10,second.metadata.sql.queryForObject("""
+                SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()
+                AND table_name LIKE 'sc_%' AND engine='InnoDB'""",Integer.class));
+        }
+    }
+
+    @Test @Order(2) void exceptionAfterBindingRollsBackEveryInsert() {
+        Requests fault=new Requests(db,new Checkpoints() {
+            @Override public void hit(String phase,String id,String ticket,int slot) {
+                if (phase.equals("BATCH_BEFORE_COMMIT")) throw new IllegalStateException("cut");
+            }
+        });
+        var second=new Item("Y",item.refFileId(),item.simFileId(),"0.10",3);
+        assertEquals("cut",assertThrows(IllegalStateException.class,() ->
+                fault.batch(CLIENT,"retry",List.of(item,second),1024)).getMessage());
+        assertEquals(0,jobs()); assertEquals(0,count("sc_batch")); assertEquals(0,count("sc_request"));
+        assertEquals(0,db.metadata.sql.queryForObject("SELECT turn_no FROM sc_dispatch",Integer.class));
+    }
+
+    @Test @Order(3) void twoContendersOneWinnerAndOneTerminal() throws Exception {
+        String batch=submit("retry");
+        assertEquals(batch,submit("retry"));
+        var start=new CyclicBarrier(2);
+        try (var workers=Executors.newFixedThreadPool(2)) {
+            var x=workers.submit(() -> { start.await(3,TimeUnit.SECONDS); return pick(alice); });
+            var y=workers.submit(() -> { start.await(3,TimeUnit.SECONDS); return pick(bob); });
+            var a=x.get(4,TimeUnit.SECONDS); var b=y.get(4,TimeUnit.SECONDS);
+            assertNotEquals(a==null,b==null);
+            var l=(a==null?b:a).lease();
+            assertEquals(1,l.epoch());
+            assertEquals(batch,l.batch());
+            assertTrue((a==null?bob:alice).renew(l));
+            attempts.timeout(l,List.of());
+            assertThrows(Stale.class,() -> attempts.timeout(l,List.of()));
+            assertEquals("FAILED",requests.batch(CLIENT,batch).status());
+            assertEquals(1,db.metadata.sql.queryForObject(
+                    "SELECT COUNT(*) FROM sc_event WHERE job_id=? AND terminal_key IS NOT NULL",Integer.class,l.id()));
+        }
+    }
+
+    @Test @Order(4) void leaseCanExpireWhileRenewalIsWaitingForRowLock() throws Exception {
+        String batch=submit("lock");
+        var first=pick(alice).lease();
+        try (var c=DriverManager.getConnection("jdbc:mysql://127.0.0.1:"+cfg.port()+"/"+cfg.name()+
+                "?sslMode=REQUIRED&socketTimeout=5000&connectTimeout=2000",cfg.user(),cfg.secret());
+             var workers=Executors.newSingleThreadExecutor()) {
+            c.setAutoCommit(false);
+            try (var q=c.prepareStatement("SELECT row_rev FROM sc_job WHERE job_id=? FOR UPDATE")) {
+                q.setString(1,first.id());
+                try (var row=q.executeQuery()) { assertTrue(row.next()); }
+            }
+            var renew=workers.submit(() -> alice.renew(first));
+            Thread.sleep(150);
+            assertFalse(renew.isDone());
+            long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);
+            while (!db.metadata.sql.queryForObject("SELECT lease_until<=UTC_TIMESTAMP(6) FROM sc_job WHERE job_id=?",
+                    Boolean.class,first.id())) {
+                assertTrue(System.nanoTime()<end);
+                Thread.sleep(10);
+            }
+            c.commit();
+            assertFalse(renew.get(2,TimeUnit.SECONDS),"expired lease revived after lock");
+        }
+        assertFalse(alice.renew(first));
+        assertThrows(Stale.class,() -> attempts.failure(first,null,"LATE",false));
+        var recovered=pick(bob).lease();
+        assertEquals(first.epoch()+1,recovered.epoch());
+        assertNotEquals(first.owner(),recovered.owner());
+        assertFalse(alice.renew(first));
+        attempts.timeout(recovered,List.of());
+        assertEquals("TIMEOUT",requests.batch(CLIENT,batch).items().getFirst().code());
+    }
+
+    @Test @Order(5) void repeatedInfrastructureFailureIsBoundedAndReleasesLease() throws Exception {
+        String batch=submit("retry-budget");
+        for(int n=0;n<4;n++) {
+            long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);
+            Picked p;
+            while ((p=pick(bob))==null) { assertTrue(System.nanoTime()<end); Thread.sleep(20); }
+            var l=p.lease();
+            assertEquals(n,l.failures());
+            assertEquals(n<3?"RETRY_WAIT":"INFRA_EXHAUSTED",attempts.failure(l,null,"INFRA",true));
+        }
+        assertEquals("FAILED",requests.batch(CLIENT,batch).status());
+        assertNull(pick(alice));
+        assertEquals(0,db.metadata.sql.queryForObject("SELECT COUNT(*) FROM sc_job WHERE lease_owner IS NOT NULL",Integer.class));
+    }
+}

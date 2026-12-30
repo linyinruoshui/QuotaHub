@@ -1,0 +1,8 @@
+batch_id,experiment_id,ref,sim,tolerance
+big,E1,long100/ref.csv,long100/sim.csv,0.10
+big,E2,long100/ref.csv,long100/sim.csv,0.10
+big,E3,long100/ref.csv,long100/sim.csv,0.10
+big,E4,long100/ref.csv,long100/sim.csv,0.10
+big,E5,long100/ref.csv,long100/sim.csv,0.10
+big,E6,long100/ref.csv,long100/sim.csv,0.10
+short,E1,short1/ref.csv,short1/sim.csv,0.10
