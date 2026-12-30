@@ -142,12 +142,20 @@ public final class LeaseQueue extends Fenced {
                 UPDATE sc_attempt SET state='ABANDONED',kind='OWNER_UNKNOWN',ended_at=UTC_TIMESTAMP(6)
                 WHERE job_id=? AND epoch=? AND state IN ('RESERVED','ACCEPTED','RUNNING')""",id,previous.epoch);
         }
+        // Ordinary claims share the original deadline, even if no heartbeat will run
+        // before it. A deadline-only settlement still needs a live fence until its
+        // terminal CAS. Both initial deadline expressions use the same statement clock.
+        long leaseMicros=policy.leaseMillis()*1000L;
         match(sql.update("""
             UPDATE sc_job q SET epoch=epoch+1,lease_owner=?,state='LEASED',recoveries=recoveries+?,
-                lease_until=TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(6)),row_rev=row_rev+1,
+                lease_until=IF(?,TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(6)),
+                    LEAST(TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(6)),
+                          COALESCE(deadline_at,TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(6))))),
+                row_rev=row_rev+1,
                 deadline_at=COALESCE(deadline_at,TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(6)))
             WHERE q.job_id=? AND q.epoch=? AND q.row_rev=? AND
-            """+eligibility,process,previous.expired && failure==null?1:0,policy.leaseMillis()*1000L,policy.jobSeconds(),
+            """+eligibility,process,previous.expired && failure==null?1:0,
+                previous.timedOut,leaseMicros,leaseMicros,policy.jobSeconds(),policy.jobSeconds(),
                 id,previous.epoch,rev),"claim");
         long sequence=advance(db,turn);
         exactly(sql.update("UPDATE sc_dispatch SET reserved_job=? WHERE lane_id=1",next));

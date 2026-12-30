@@ -145,4 +145,69 @@ class MySqlContractTest {
         assertNull(pick(alice));
         assertEquals(0,db.metadata.sql.queryForObject("SELECT COUNT(*) FROM sc_job WHERE lease_owner IS NOT NULL",Integer.class));
     }
+
+    @Test @Order(6) void retryWithoutAnotherHeartbeatExpiresAtTheOriginalDeadline() throws Exception {
+        var policy=new Policy(15000,4000,5,3,3);
+        var worker=new LeaseQueue(db,policy,Checkpoints.NONE,UUID.randomUUID().toString());
+        var writes=new Attempts(db,policy,Checkpoints.NONE);
+        var sql=db.metadata.sql;
+        String batch=submit("deadline-retry");
+        var first=pick(worker).lease();
+        assertEquals(batch,first.batch());
+        String capped="""
+            SELECT CAST(deadline_at AS CHAR) FROM sc_job
+            WHERE job_id=? AND lease_until=deadline_at AND deadline_at>UTC_TIMESTAMP(6)""";
+        String original=sql.queryForObject(capped,String.class,first.id());
+        assertEquals("RETRY_WAIT",writes.failure(first,null,"INFRA",true));
+        long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(8);
+        Picked retry;
+        while ((retry=pick(worker))==null) { assertTrue(System.nanoTime()<end); Thread.sleep(20); }
+        assertNull(retry.immediateFailure());
+        var second=retry.lease();
+        assertEquals(first.epoch()+1,second.epoch());
+        assertEquals(original,sql.queryForObject(capped,String.class,second.id()));
+        var ticket=writes.reserve(second,"READ",-1,false).ticket();
+        writes.accepted(ticket);
+        writes.start(ticket);
+        // Omit a heartbeat, as on a late retry whose next pulse misses the deadline.
+        assertNull(bob.expire());
+        while (!sql.queryForObject("SELECT deadline_at<=UTC_TIMESTAMP(6) FROM sc_job WHERE job_id=?",
+                Boolean.class,second.id())) {
+            assertTrue(System.nanoTime()<end);
+            Thread.sleep(25);
+        }
+        var settled=bob.expire();
+        assertNotNull(settled);
+        assertEquals("JOB_DEADLINE",settled.immediateFailure());
+        assertEquals(second.epoch()+1,settled.lease().epoch());
+        assertEquals("ABANDONED",writes.status(ticket));
+        assertFalse(worker.renew(second));
+        assertThrows(Stale.class,() -> writes.ok(ticket));
+        assertNull(bob.expire());
+        assertEquals("JOB_DEADLINE",requests.batch(CLIENT,batch).items().getFirst().code());
+        assertEquals(1,sql.queryForObject(
+                "SELECT COUNT(*) FROM sc_event WHERE job_id=? AND terminal_key IS NOT NULL",Integer.class,second.id()));
+    }
+
+    @Test @Order(7) void legacyLeaseIsNotPreemptedAndCanSettleOnClaim() {
+        var sql=db.metadata.sql;
+        var worker=new LeaseQueue(db,new Policy(15000,4000,120,3,3),Checkpoints.NONE,UUID.randomUUID().toString());
+        String batch=submit("deadline-legacy");
+        var first=pick(worker).lease();
+        assertEquals(batch,first.batch());
+        // Simulate an old software version leaving a live lease beyond the total deadline.
+        assertEquals(1,sql.update("""
+            UPDATE sc_job SET deadline_at=TIMESTAMPADD(SECOND,-1,UTC_TIMESTAMP(6))
+            WHERE job_id=? AND lease_until>UTC_TIMESTAMP(6)""",first.id()));
+        assertNull(bob.expire());
+        assertNull(pick(bob));
+        assertFalse(worker.renew(first));
+        assertEquals(1,sql.update("UPDATE sc_job SET lease_until=deadline_at WHERE job_id=?",first.id()));
+        var settled=pick(bob);
+        assertEquals("JOB_DEADLINE",settled.immediateFailure());
+        assertEquals(first.epoch()+1,settled.lease().epoch());
+        assertEquals("FAILED",requests.batch(CLIENT,batch).status());
+        assertNull(bob.expire());
+        assertNull(pick(bob));
+    }
 }
