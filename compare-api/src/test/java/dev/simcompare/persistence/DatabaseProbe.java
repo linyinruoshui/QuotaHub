@@ -9,6 +9,21 @@ import java.util.List;
 public final class DatabaseProbe {
     private DatabaseProbe() {}
 
+    /** Read the actual session of each application pool inside its transaction. */
+    public static String connections(Database db) {
+        var facts=new java.util.StringJoiner("|");
+        for (var access:List.of(db.metadata,db.scheduler,db.pulse)) {
+            facts.add(access.call(() -> {
+                var session=access.sql.queryForObject("""
+                    SELECT CONCAT_WS(' ',CONNECTION_ID(),VERSION(),@@server_uuid,DATABASE(),
+                        @@session.transaction_isolation,UTC_TIMESTAMP(6))""",String.class);
+                var tls=access.sql.queryForMap("SHOW SESSION STATUS LIKE 'Ssl_version'").get("Value");
+                return session+" "+tls;
+            }));
+        }
+        return facts.toString();
+    }
+
     public static String readiness(Database db) {
         String uuid=null;
         int connected=0;

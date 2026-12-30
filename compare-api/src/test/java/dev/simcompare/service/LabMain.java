@@ -66,6 +66,29 @@ public final class LabMain implements Checkpoints {
         if (leases.size()>=48) leases.remove(leases.keySet().iterator().next());
         leases.put(l.id(),l);
     }
+    @Override public void submitted(Ticket t) {
+        // Reservation committed, but the coordinator has not taken its local credit yet.
+        hit("SUBMITTED_"+t.stage(),t.lease().id(),t.id(),t.slot());
+    }
+
+    // Keep all JDK offer, size and capacity behavior. Only a worker about to dequeue can wait.
+    private final class GatedQueue extends ArrayBlockingQueue<Runnable> {
+        private static final long serialVersionUID=1L;
+        GatedQueue(int capacity) { super(capacity); }
+        private void beforeTake() {
+            if (Thread.currentThread().getName().startsWith("sc-cpu-"))
+                hit("BEFORE_COMPUTE_TAKE","pool","",-1);
+        }
+        @Override public Runnable take() throws InterruptedException {
+            beforeTake();
+            return super.take();
+        }
+        @Override public Runnable poll(long timeout,TimeUnit unit) throws InterruptedException {
+            beforeTake();
+            return super.poll(timeout,unit);
+        }
+    }
+
     @Override public void input(Lease l) throws IOException {
         if (ioFailures.getAndUpdate(n -> n==0?0:n-1)>0) {
             emit("IO_FAULT "+l.id());
@@ -114,6 +137,8 @@ public final class LabMain implements Checkpoints {
         var app=new SpringApplication(ApiApp.class);
         app.addInitializers(child -> {
             child.getBeanFactory().registerSingleton("labProbes",this);
+            if (off.contains("FREE_DEQUEUE"))
+                child.getBeanFactory().registerSingleton("labQueues",(QueueFactory)GatedQueue::new);
             if (off.contains("ROLLBACK_POOL")) {
                 child.getBeanFactory().addBeanPostProcessor(new BeanPostProcessor() {
                     @Override public Object postProcessBeforeInitialization(Object bean,String name) {
@@ -169,6 +194,15 @@ public final class LabMain implements Checkpoints {
                 return changes.toString();
             }
             case "ROLLBACK" -> { rollback.set(true); return apply(2,2); }
+            case "POOL" -> {
+                var pool=registry.require(a[2]);
+                return "generation="+pool.generation()+" size="+pool.getPoolSize()
+                        +" active="+pool.getActiveCount()+" queued="+pool.getQueue().size()
+                        +" remaining="+pool.getQueue().remainingCapacity()+" rejected="+pool.rejectionCount()
+                        +" core="+pool.getCorePoolSize()+" max="+pool.getMaximumPoolSize()
+                        +" queue="+System.identityHashCode(pool.getQueue());
+            }
+            case "DB_FACTS" -> { return DatabaseProbe.connections(db); }
             case "DB_READY" -> { return DatabaseProbe.readiness(db); }
             case "RENEW" -> {
                 var l=Objects.requireNonNull(leases.get(a[2]));
