@@ -81,7 +81,13 @@ final class Audit {
             String id=String.join("/",Arrays.copyOfRange(e,2,7));
             String name=e[8], lane=e[7], group=lane+"/"+e[2];
             boolean reserved=name.equals("RESERVED");
-            boolean transfer=(reserved && e[6].equals("1"))||name.equals("RETRY");
+            boolean transfer=(reserved && e[6].equals("1"))||name.equals("RETRY")||name.equals("REPLAY_RESUMED");
+            if (name.equals("REPLAY_DEFERRED")) {
+                assertFalse(states.containsKey(id));
+                assertTrue(Integer.parseInt(e[6])>1);
+                held.merge(lane,-1,Integer::sum);
+                held.merge(group,-1,Integer::sum);
+            }
             boolean end=Set.of("OK","FAILED","CANCELLED","REJECTED","CANCEL_UNSTARTED").contains(name);
             if (transfer) {
                 held.merge(lane,1,Integer::sum);
@@ -139,7 +145,8 @@ final class Audit {
             assertEquals(submit-reject,history.stream().filter(r->r[8].equals("ACCEPTED")).count());
             assertEquals(reject,history.stream().filter(r->r[8].equals("REJECTED")).count());
             assertEquals(start,history.stream().filter(r->r[8].equals("START")).count());
-            assertEquals(retry,history.stream().filter(r->r[8].equals("RETRY")).count());
+            long withdrawn=history.stream().filter(r->r[8].equals("CANCEL_REPLAY")).count();
+            assertEquals(retry+withdrawn,history.stream().filter(r->r[8].equals("RETRY")).count());
             assertEquals(submit-reject,start+never);
             assertEquals(start,ok+fail+cancelled);
             assertEquals(0,Long.parseLong(lane[13]));

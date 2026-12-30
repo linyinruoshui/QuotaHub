@@ -19,6 +19,9 @@ import static io.simcompare.pool.PoolChange.*;
  * Configuration writers and shutdown synchronize on this particular executor.
  */
 public class ManagedExecutor extends ThreadPoolExecutor {
+    // Only registered size changes and the final nonblocking growth handoff
+    // share this gate. No DB operation, listener, or owner callback runs inside.
+    final Object replayGate = new Object();
     private final PoolSpec spec;
     private final Workers workers;
     private final CountingAbort abort;
@@ -55,6 +58,21 @@ public class ManagedExecutor extends ThreadPoolExecutor {
         long latest=Math.max(delivered,generation);
         if (refusedAt<0 || latest<=refusedAt || latest<=invalidThrough || closing || isShutdown()) return -1;
         return getQueue().remainingCapacity()>0 || getPoolSize()<getMaximumPoolSize() ? latest : -1;
+    }
+
+    /**
+     * The eligibility check can precede a DB reservation or an observer callback.
+     * Check the exact generation again and protect the JDK offer from a second
+     * resize. False means no execute and no refusal: leave the old timer armed.
+     * A real rejection still escapes, with its original sequence and generation.
+     */
+    public final boolean tryGrowthReplay(Runnable task, long refusedAt, long selected) {
+        if (selected <= 0) throw new IllegalArgumentException("Missing growth generation");
+        synchronized (replayGate) {
+            if (selected != generation || replayGeneration(refusedAt, selected) != selected) return false;
+            super.execute(task);
+            return true;
+        }
     }
 
     /** Only the exception belonging to this exact execute call can authorize an early replay. */

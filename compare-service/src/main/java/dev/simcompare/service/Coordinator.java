@@ -408,16 +408,24 @@ final class Coordinator implements AutoCloseable, ManagedExecutor.CloseOwner {
         var task=lane.eligible(trace.now());
         if (task==null || urgent.get()) return false;
         lane.claim(task);
-        var work=task.describe(task.attempts);
-        if (task.attempts>1) {
-            trace.replay(task,work,task.consumedAt>=0?"GROWTH":"TIMER");
-            trace.event("RETRY",work,lane);
-        }
-        trace.event("RESERVED",work,lane);
+        var work=task.describe(task.attempts+1);
+        if (task.attempts>0) trace.event(task.retryPending?"REPLAY_RESUMED":"RETRY",work,lane);
+        boolean growth=task.consumedAt>=0;
+        if (!growth) recordSubmission(lane,task,work);
         var ticket=new Ticket(task,work,lane);
         try {
-            lane.executor.execute(ticket);
+            if (growth) {
+                if (!lane.executor.tryGrowthReplay(ticket,task.refusedAt,task.consumedAt)) {
+                    trace.replay(task,work,"DEFERRED");
+                    lane.defer(task);
+                    trace.event("REPLAY_DEFERRED",work,lane);
+                    return true;
+                }
+            } else {
+                lane.executor.execute(ticket);
+            }
         } catch (RejectedExecutionException rejected) {
+            if (growth) recordSubmission(lane,task,work);
             var stamp=lane.executor.refusal(rejected,ticket);
             task.registeredAt=lane.executor.generation();
             task.refusedAt=stamp==null ? -1 : stamp.generation();
@@ -437,10 +445,19 @@ final class Coordinator implements AutoCloseable, ManagedExecutor.CloseOwner {
             } else trace.event("RETRY_WAIT",work,lane);
             return true;
         }
+        if (growth) recordSubmission(lane,task,work);
         lane.accepted(task);
         accepted.add(ticket);
         trace.event("ACCEPTED",work,lane);
         return true;
+    }
+
+    // Only actual attempts enter the ledger. Worker signals are consumed later
+    // on this owner thread, so RESERVED still precedes ACCEPTED and START.
+    private void recordSubmission(Lane lane, Task task, Work work) {
+        lane.submitted(task);
+        if (task.attempts>1) trace.replay(task,work,task.consumedAt>=0?"GROWTH":"TIMER");
+        trace.event("RESERVED",work,lane);
     }
 
     private void complete(Done done) {
@@ -487,7 +504,8 @@ final class Coordinator implements AutoCloseable, ManagedExecutor.CloseOwner {
     private void fail(Experiment job, String reason, String detail) {
         job.stop(reason,detail);
         for (var lane : lanes) lane.cancel(job,task ->
-                trace.event("CANCEL_PENDING",task.describe(Math.max(1,task.attempts)),lane));
+                trace.event(task.retryPending?"CANCEL_REPLAY":"CANCEL_PENDING",
+                        task.describe(task.retryPending?task.attempts+1:Math.max(1,task.attempts)),lane));
         retireIfComplete(job);
     }
 

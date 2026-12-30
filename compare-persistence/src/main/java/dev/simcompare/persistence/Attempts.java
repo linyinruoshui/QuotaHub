@@ -52,6 +52,19 @@ public final class Attempts extends Fenced {
         });
     }
 
+    /** Revalidate an unsubmitted ticket after releasing speculative local credits. */
+    public void resume(Ticket t) {
+        valid(t.lease(),() -> {
+            match(sql.queryForObject("""
+                SELECT COUNT(*) FROM sc_attempt
+                WHERE ticket_id=? AND job_id=? AND epoch=? AND stage=? AND slot_no=? AND attempt_no=?
+                  AND state='RESERVED' AND accepted_at IS NULL AND started_at IS NULL""",
+                    Integer.class,t.id(),t.lease().id(),t.lease().epoch(),t.stage(),t.slot(),t.attempt()),
+                    "resume reserved ticket");
+            return null;
+        });
+    }
+
     public void accepted(Ticket t) {
         valid(t.lease(),() -> { change(t,"RESERVED","ACCEPTED",null); return null; });
     }

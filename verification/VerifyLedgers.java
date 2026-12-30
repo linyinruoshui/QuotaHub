@@ -59,6 +59,7 @@ public class VerifyLedgers {
         }
         ensure(timed.size()==n(a,r->!r[9].isEmpty()),folder);
         var state=new HashMap<String,String>();
+        var deferred=new HashSet<String>();
         var credit=new HashMap<String,Integer>();
         var index=new HashMap<String,Integer>();
         long seq=0;
@@ -67,7 +68,13 @@ public class VerifyLedgers {
             ensure(Long.parseLong(e[0])==++seq,key);
             int delta=0;
             switch(action) {
-                case "RETRY" -> { ensure(Integer.parseInt(e[6])>1,key); delta=1; }
+                case "RETRY" -> { ensure(Integer.parseInt(e[6])>1 && !deferred.contains(key),key); delta=1; }
+                case "REPLAY_RESUMED" -> { ensure(deferred.remove(key),key); delta=1; }
+                case "CANCEL_REPLAY" -> ensure(deferred.remove(key),key);
+                case "REPLAY_DEFERRED" -> {
+                    ensure(Integer.parseInt(e[6])>1 && !state.containsKey(key) && deferred.add(key),key);
+                    delta=-1;
+                }
                 case "RESERVED" -> {
                     ensure(attempts.containsKey(key) && state.put(key,"pending")==null,key);
                     if(e[6].equals("1")) delta=1;
@@ -93,7 +100,7 @@ public class VerifyLedgers {
             int global=credit.merge(pool,delta,Integer::sum),local=credit.merge(group,delta,Integer::sum);
             ensure(global>=local && local>=0 && Integer.parseInt(e[9])==global && Integer.parseInt(e[10])==local,key);
         }
-        ensure(attempts.isEmpty() && state.isEmpty() && credit.values().stream().allMatch(x->x==0),folder);
+        ensure(deferred.isEmpty() && attempts.isEmpty() && state.isEmpty() && credit.values().stream().allMatch(x->x==0),folder);
         var unique=new HashSet<String>();
         for(var s:statuses) {
             ensure(unique.add(s[0]+"/"+s[1]),folder);

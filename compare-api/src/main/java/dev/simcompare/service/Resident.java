@@ -120,6 +120,20 @@ final class Resident implements AutoCloseable, ManagedExecutor.CloseOwner {
 
         Execution(Ticket t,Step step,DispatchLane lane) { this.t=t; this.step=step; this.lane=lane; }
         Resident resident() { return Resident.this; }
+
+        // Only this ticket's worker can race its execute record. The pool gate
+        // has already been released when the journal is written. In particular
+        // no JDBC call or latch wait occurs under this private handoff monitor.
+        synchronized boolean submitGrowth() {
+            if (!lane.pool.tryGrowthReplay(this,step.rejectedAt,step.consumedAt)) return false;
+            log.ticket("EXECUTE",t,"growth="+step.consumedAt);
+            return true;
+        }
+
+        private synchronized void recordStart() {
+            log.ticket("START_LOCAL",t,"owned="+lane.pool.owns(Thread.currentThread()));
+        }
+
         void release(boolean allowed) {
             if (handedOff.compareAndSet(false,true)) { grant=allowed; gate.countDown(); }
         }
@@ -130,7 +144,7 @@ final class Resident implements AutoCloseable, ManagedExecutor.CloseOwner {
             // A take has now happened (or a worker was added). Coalesced permit only,
             // with no user callback, lock or storage operation on the wake-up path.
             LockSupport.unpark(coordinator);
-            log.ticket("START_LOCAL",t,"owned="+lane.pool.owns(Thread.currentThread()));
+            recordStart();
             try {
                 if (!gate.await(5,SECONDS) || !grant || step.run.stopped || urgent.get())
                     throw new CancellationException("start not authorized");
@@ -260,32 +274,59 @@ final class Resident implements AutoCloseable, ManagedExecutor.CloseOwner {
         if (step==null || urgent.get()) return false;
         Run run=step.run;
         Lease l=run.lease;
-        Reservation reservation;
+        boolean resumed=step.pending!=null;
+        if (!resumed && step.expanded()) hooks.hit("GROWTH_SELECTED_"+step.stage,l.id(),"",step.slot);
+        Ticket t;
         try {
-            reservation=attempts.reserve(l,step.stage,step.slot,step.expanded());
+            if (resumed) {
+                t=step.pending;
+                attempts.resume(t);
+            } else {
+                Reservation reservation=attempts.reserve(l,step.stage,step.slot,step.expanded());
+                if (reservation.ticket()==null) {
+                    step.eligibleAt=System.nanoTime()+MICROSECONDS.toNanos(reservation.waitMicros());
+                    log.write("PERSISTED_WAIT",l,null,step.stage,step.slot,lane.name,"us="+reservation.waitMicros());
+                    return false;
+                }
+                t=reservation.ticket();
+            }
         } catch (RuntimeException failure) {
-            fenceError(run,"reserve",failure);
+            fenceError(run,resumed?"resume":"reserve",failure);
             return true;
         }
-        if (reservation.ticket()==null) {
-            step.eligibleAt=System.nanoTime()+MICROSECONDS.toNanos(reservation.waitMicros());
-            log.write("PERSISTED_WAIT",l,null,step.stage,step.slot,lane.name,"us="+reservation.waitMicros());
-            return false;
-        }
-        Ticket t=reservation.ticket();
-        hooks.submitted(t);
+        if (!resumed) hooks.submitted(t);
+        step.pending=null;
         var execution=new Execution(t,step,lane);
         lane.reserve(step);
-        log.ticket("RESERVE",t,"held="+lane.credits.used()+" batchHeld="+lane.credits.held(l.batch())+
+        log.ticket(resumed?"RESUME_RESERVED":"RESERVE",t,"held="+lane.credits.used()+" batchHeld="+lane.credits.held(l.batch())+
                 " expanded="+step.expanded()+" refusals="+t.rejected()+" bytes="+bytes+
                 step.provenance(step.expanded()?"GROWTH":step.eligibleAt!=0?"TIMER":"READY"));
-        step.consumedAt=-1;
-        hooks.hit("PRE_EXECUTE_"+t.stage(),l.id(),t.id(),t.slot());
+        if (!resumed) hooks.hit("PRE_EXECUTE_"+t.stage(),l.id(),t.id(),t.slot());
+        boolean growth=step.expanded();
         try {
+            if (growth) {
+                if (!execution.submitGrowth()) {
+                    // Still RESERVED in the DB. No execute, refusal, rotation, or
+                    // new retry timer. A stop/lease loss fences this ticket too.
+                    step.pending=t;
+                    lane.revoked++;
+                    lane.release(step);
+                    log.ticket("GROWTH_DEFERRED",t,"held="+lane.credits.used()+
+                            " batchHeld="+lane.credits.held(l.batch())+
+                            " selected="+step.consumedAt+" current="+lane.pool.generation());
+                    step.consumedAt=-1;
+                    return true;
+                }
+            } else {
+                log.ticket("EXECUTE",t,"");
+                lane.pool.execute(execution);
+            }
             lane.submitted++;
-            log.ticket("EXECUTE",t,"");
-            lane.pool.execute(execution);
+            step.consumedAt=-1;
         } catch (RejectedExecutionException saturation) {
+            lane.submitted++;
+            if (growth) log.ticket("EXECUTE",t,"growth="+step.consumedAt);
+            step.consumedAt=-1;
             var stamp=lane.pool.refusal(saturation,execution);
             step.registeredAt=lane.pool.generation();
             step.rejectedAt=stamp==null ? -1 : stamp.generation();
@@ -307,7 +348,7 @@ final class Resident implements AutoCloseable, ManagedExecutor.CloseOwner {
             } catch (RuntimeException failure) { fenceError(run,"refusal",failure); }
             return true;
         } catch (RuntimeException fault) {
-            lane.submitted--; lane.revoked++;
+            lane.revoked++;
             release(execution,"REVOKED");
             fail(run,null,"SUBMISSION_ERROR",true);
             return true;

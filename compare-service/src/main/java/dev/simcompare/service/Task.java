@@ -7,6 +7,7 @@ final class Task {
     final Sharding.Shard shard;
     final long eligible;
     int attempts;
+    boolean retryPending;
     long notBefore;
     long refusedAt=-1, registeredAt=-1, consumedAt=-1, refusalSequence=-1;
     State state = State.READY;

@@ -84,8 +84,21 @@ final class Lane {
         inFlight=credits.claim(task.batch());
         task.job.outstanding++;
         task.state=Task.State.RESERVED;
+    }
+
+    void submitted(Task task) {
         if (task.attempts++>0) retried++;
         submissions++;
+        task.retryPending=false;
+    }
+
+    // A speculative claim never entered the executor. Keep the FIFO head, the
+    // refusal stamp and the timer. Credits go back before the owner yields.
+    void defer(Task task) {
+        unclaim(task);
+        task.state=Task.State.RETRY_WAIT;
+        task.retryPending=true;
+        task.consumedAt=-1;
     }
 
     /** Move this batch to the tail only after execute has returned normally. */
@@ -100,10 +113,14 @@ final class Lane {
     }
 
     void release(Task task) {
+        unclaim(task);
+        releases++;
+    }
+
+    private void unclaim(Task task) {
         if (task.job.outstanding<=0) throw new IllegalStateException("Double release");
         inFlight=credits.release(task.batch());
         task.job.outstanding--;
-        releases++;
     }
 
     void cancel(Experiment job, Consumer<Task> sink) {

@@ -57,21 +57,23 @@ public final class PoolRegistry implements AutoCloseable {
         PoolChange.Result result;
         ManagedExecutor.CloseOwner notify = null;
         long generation = 0;
-        synchronized (pool) {
-            if (closed || pool != pools.get(request.poolId())) {
-                var read = new PoolChange.Sizes(pool.getCorePoolSize(), pool.getMaximumPoolSize());
-                return new PoolChange.Result(request, read, read, PoolChange.Status.CLOSED, "Closing");
-            }
-            result = pool.apply(request);
-            if (result.status() == PoolChange.Status.APPLIED
-                    && (result.actual().max() > result.before().max() ||
-                        result.actual().core() > result.before().core())) {
-                generation = pool.grew();
-                notify = pool.owner();
-            } else if (result.status()==PoolChange.Status.APPLIED ||
-                       result.status()==PoolChange.Status.ROLLBACK_FAILED) {
-                // A pure shrink or uncertain readback cancels delayed growth notices.
-                pool.invalidateGrowth();
+        synchronized (pool.replayGate) {
+            synchronized (pool) {
+                if (closed || pool != pools.get(request.poolId())) {
+                    var read = new PoolChange.Sizes(pool.getCorePoolSize(), pool.getMaximumPoolSize());
+                    return new PoolChange.Result(request, read, read, PoolChange.Status.CLOSED, "Closing");
+                }
+                result = pool.apply(request);
+                if (result.status() == PoolChange.Status.APPLIED
+                        && (result.actual().max() > result.before().max() ||
+                            result.actual().core() > result.before().core())) {
+                    generation = pool.grew();
+                    notify = pool.owner();
+                } else if (result.status()==PoolChange.Status.APPLIED ||
+                           result.status()==PoolChange.Status.ROLLBACK_FAILED) {
+                    // A pure shrink or uncertain readback cancels delayed growth notices.
+                    pool.invalidateGrowth();
+                }
             }
         }
         if (notify != null) {

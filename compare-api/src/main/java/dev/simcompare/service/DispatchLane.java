@@ -1,6 +1,7 @@
 package dev.simcompare.service;
 
 import dev.simcompare.persistence.Work.Lease;
+import dev.simcompare.persistence.Work.Ticket;
 import io.simcompare.pool.ManagedExecutor;
 
 import java.util.*;
@@ -19,6 +20,9 @@ final class DispatchLane {
         final Run run;
         final String stage;
         final int slot;
+        // A changed growth generation may invalidate admission after the DB
+        // commit. Reuse the unsubmitted ticket, never the old lease authority.
+        Ticket pending;
         long eligibleAt;
         long rejectedAt=-1,registeredAt=-1,consumedAt=-1,refusalSequence=-1;
         boolean expanded() { return consumedAt>=0; }
