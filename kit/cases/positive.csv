@@ -1,0 +1,5 @@
+batch_id,experiment_id,ref,sim,tolerance
+long,same,data/long100/ref.csv,data/long100/sim.csv,0.10
+short,same,data/short1/ref.csv,data/short1/sim.csv,0.10
+wide,hot,data/hot/ref.csv,data/hot/sim.csv,0.09
+wide,sparse,data/sparse/ref.csv,data/sparse/sim.csv,0.1
